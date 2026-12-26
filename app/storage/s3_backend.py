@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import mimetypes
+import time
 from datetime import datetime, timezone
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Callable, Iterator, TypeVar
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from app.aws_logs import install_aws_sdk_log_bridge, log_aws_event
 from app.models import DriveItem, ListResponse, StorageStatus
 from app.storage.base import (
     FileStream,
@@ -23,11 +25,86 @@ from app.storage.base import (
     validate_item_name,
 )
 
+_T = TypeVar("_T")
+
 
 def _is_not_found(exc: ClientError) -> bool:
     code = str(exc.response.get("Error", {}).get("Code", ""))
     status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
     return code in {"NoSuchKey", "404", "NotFound"} or status == 404
+
+
+CREDENTIAL_LABELS = {
+    "explicit": "Explicit (.env / config)",
+    "env": "Environment variables",
+    "shared-credentials-file": "Shared AWS credentials (~/.aws)",
+    "config-file": "AWS config file (~/.aws)",
+    "iam-role": "EC2 IAM Instance Role",
+    "ec2-metadata": "EC2 IAM Instance Role",
+    "container-role": "ECS Container IAM Role",
+    "assume-role": "IAM AssumeRole",
+    "sso": "AWS SSO",
+}
+
+
+def resolve_credential_source(session: boto3.Session) -> str:
+    """Inspect the active boto3 credential provider without failing on missing creds."""
+    try:
+        creds = session.get_credentials()
+    except Exception:
+        return "Unavailable"
+    if creds is None:
+        return "None found"
+    method = getattr(creds, "method", None) or "unknown"
+    return CREDENTIAL_LABELS.get(method, method)
+
+
+def build_s3_client(
+    region: str = "",
+    aws_access_key_id: str = "",
+    aws_secret_access_key: str = "",
+    aws_session_token: str = "",
+    endpoint_url: str = "",
+) -> tuple[Any, str | None, str]:
+    """Build a boto3 S3 client supporting explicit keys, env vars, and EC2 IAM roles."""
+    install_aws_sdk_log_bridge()
+
+    session_kwargs: dict[str, Any] = {}
+    clean_region = region.strip()
+    if clean_region:
+        session_kwargs["region_name"] = clean_region
+
+    key_id = aws_access_key_id.strip()
+    secret = aws_secret_access_key.strip()
+    token = aws_session_token.strip()
+    if key_id and secret:
+        session_kwargs["aws_access_key_id"] = key_id
+        session_kwargs["aws_secret_access_key"] = secret
+        if token:
+            session_kwargs["aws_session_token"] = token
+
+    session = boto3.Session(**session_kwargs)
+    resolved_region = clean_region or session.region_name or None
+    cred_source = resolve_credential_source(session)
+
+    log_aws_event(
+        level="WARNING" if cred_source in {"None found", "Unavailable"} else "INFO",
+        source="aws.credentials",
+        operation="ResolveCredentials",
+        message=f"Credential source: {cred_source} (region: {resolved_region or 'auto'})",
+    )
+
+    client_kwargs: dict[str, Any] = {
+        "config": Config(signature_version="s3v4"),
+    }
+    if resolved_region:
+        client_kwargs["region_name"] = resolved_region
+    clean_endpoint = endpoint_url.strip()
+    if clean_endpoint:
+        client_kwargs["endpoint_url"] = clean_endpoint
+
+    client = session.client("s3", **client_kwargs)
+    return client, resolved_region, cred_source
 
 
 class S3Backend(StorageBackend):
@@ -36,33 +113,33 @@ class S3Backend(StorageBackend):
     def __init__(
         self,
         bucket: str,
-        region: str = "us-east-1",
+        region: str = "",
         aws_access_key_id: str = "",
         aws_secret_access_key: str = "",
+        aws_session_token: str = "",
         endpoint_url: str = "",
         root_prefix: str = "",
         client: Any | None = None,
+        credential_source: str | None = None,
     ) -> None:
         self.bucket = bucket.strip()
         if not self.bucket:
             raise ValueError("S3_BUCKET_NAME must be configured when using S3Backend.")
-        self.region = region.strip() or "us-east-1"
         self.endpoint_url = endpoint_url.strip() or None
         self.root_prefix = normalize_folder_path(root_prefix)
 
         if client is not None:
             self.client = client
+            self.region = region.strip() or None
+            self.credential_source = credential_source or "Injected client"
         else:
-            kwargs: dict[str, Any] = {
-                "region_name": self.region,
-                "config": Config(signature_version="s3v4"),
-            }
-            if aws_access_key_id.strip() and aws_secret_access_key.strip():
-                kwargs["aws_access_key_id"] = aws_access_key_id.strip()
-                kwargs["aws_secret_access_key"] = aws_secret_access_key.strip()
-            if self.endpoint_url:
-                kwargs["endpoint_url"] = self.endpoint_url
-            self.client = boto3.client("s3", **kwargs)
+            self.client, self.region, self.credential_source = build_s3_client(
+                region=region,
+                aws_access_key_id=aws_access_key_id,
+                aws_secret_access_key=aws_secret_access_key,
+                aws_session_token=aws_session_token,
+                endpoint_url=endpoint_url,
+            )
 
     @property
     def _root_key_prefix(self) -> str:
@@ -83,9 +160,85 @@ class S3Backend(StorageBackend):
             return key[len(self._root_key_prefix) :]
         return key
 
-    def _file_exists(self, file_path: str) -> bool:
+    def _exec(
+        self,
+        operation: str,
+        fn: Callable[[], _T],
+        key: str | None = None,
+        ignore_not_found: bool = False,
+    ) -> _T:
+        t0 = time.perf_counter()
         try:
-            self.client.head_object(Bucket=self.bucket, Key=self._to_file_key(file_path))
+            resp = fn()
+            dur = round((time.perf_counter() - t0) * 1000, 1)
+            req_id = (
+                resp.get("ResponseMetadata", {}).get("RequestId")
+                if isinstance(resp, dict)
+                else None
+            )
+            log_aws_event(
+                level="INFO",
+                source="s3.api",
+                operation=operation,
+                bucket=self.bucket,
+                key=key,
+                duration_ms=dur,
+                request_id=req_id,
+                message=f"{operation} OK",
+            )
+            return resp
+        except ClientError as exc:
+            dur = round((time.perf_counter() - t0) * 1000, 1)
+            err = exc.response.get("Error", {})
+            meta = exc.response.get("ResponseMetadata", {})
+            if ignore_not_found and _is_not_found(exc):
+                log_aws_event(
+                    level="INFO",
+                    source="s3.api",
+                    operation=operation,
+                    bucket=self.bucket,
+                    key=key,
+                    duration_ms=dur,
+                    request_id=meta.get("RequestId"),
+                    error_code=str(err.get("Code", "")),
+                    message=f"{operation} not found (checked)",
+                )
+            else:
+                log_aws_event(
+                    level="ERROR",
+                    source="s3.api",
+                    operation=operation,
+                    bucket=self.bucket,
+                    key=key,
+                    duration_ms=dur,
+                    request_id=meta.get("RequestId"),
+                    error_code=str(err.get("Code", "")),
+                    message=f"{operation} failed: {err.get('Message') or exc}",
+                )
+            raise
+        except BotoCoreError as exc:
+            dur = round((time.perf_counter() - t0) * 1000, 1)
+            log_aws_event(
+                level="ERROR",
+                source="s3.api",
+                operation=operation,
+                bucket=self.bucket,
+                key=key,
+                duration_ms=dur,
+                error_code=type(exc).__name__,
+                message=f"{operation} failed: {exc}",
+            )
+            raise
+
+    def _file_exists(self, file_path: str) -> bool:
+        key = self._to_file_key(file_path)
+        try:
+            self._exec(
+                "HeadObject",
+                lambda: self.client.head_object(Bucket=self.bucket, Key=key),
+                key=key,
+                ignore_not_found=True,
+            )
             return True
         except ClientError as exc:
             if _is_not_found(exc):
@@ -96,10 +249,15 @@ class S3Backend(StorageBackend):
         norm = normalize_folder_path(folder_path)
         if not norm:
             return True
-        resp = self.client.list_objects_v2(
-            Bucket=self.bucket,
-            Prefix=self._to_folder_key(norm),
-            MaxKeys=1,
+        prefix = self._to_folder_key(norm)
+        resp = self._exec(
+            "ListObjectsV2",
+            lambda: self.client.list_objects_v2(
+                Bucket=self.bucket,
+                Prefix=prefix,
+                MaxKeys=1,
+            ),
+            key=prefix,
         )
         return bool(resp.get("Contents") or resp.get("CommonPrefixes"))
 
@@ -110,7 +268,11 @@ class S3Backend(StorageBackend):
             params: dict[str, Any] = {"Bucket": self.bucket, "Prefix": prefix}
             if token:
                 params["ContinuationToken"] = token
-            resp = self.client.list_objects_v2(**params)
+            resp = self._exec(
+                "ListObjectsV2",
+                lambda p=params: self.client.list_objects_v2(**p),
+                key=prefix or "/",
+            )
             objects.extend(resp.get("Contents", []))
             if not resp.get("IsTruncated"):
                 break
@@ -120,9 +282,13 @@ class S3Backend(StorageBackend):
     def _delete_keys(self, keys: list[str]) -> None:
         for idx in range(0, len(keys), 1000):
             chunk = keys[idx : idx + 1000]
-            self.client.delete_objects(
-                Bucket=self.bucket,
-                Delete={"Objects": [{"Key": key} for key in chunk], "Quiet": True},
+            self._exec(
+                "DeleteObjects",
+                lambda c=chunk: self.client.delete_objects(
+                    Bucket=self.bucket,
+                    Delete={"Objects": [{"Key": key} for key in c], "Quiet": True},
+                ),
+                key=f"{len(chunk)} key(s)",
             )
 
     def ensure_folder(self, folder_path: str) -> None:
@@ -140,15 +306,29 @@ class S3Backend(StorageBackend):
                     f"Cannot create folder '{partial}': a file with that name exists."
                 )
             if not self._folder_exists(partial):
-                self.client.put_object(
-                    Bucket=self.bucket,
-                    Key=self._to_folder_key(partial),
-                    Body=b"",
+                folder_key = self._to_folder_key(partial)
+                self._exec(
+                    "PutObject",
+                    lambda fk=folder_key: self.client.put_object(
+                        Bucket=self.bucket,
+                        Key=fk,
+                        Body=b"",
+                    ),
+                    key=folder_key,
                 )
 
     def status(self) -> StorageStatus:
         try:
-            self.client.head_bucket(Bucket=self.bucket)
+            head_resp = self._exec(
+                "HeadBucket",
+                lambda: self.client.head_bucket(Bucket=self.bucket),
+            )
+            detected_region = (
+                head_resp.get("ResponseMetadata", {})
+                .get("HTTPHeaders", {})
+                .get("x-amz-bucket-region")
+            )
+            region = detected_region or self.region
             objects = self._list_all_keys(self._root_key_prefix)
             folders: set[str] = set()
             total_files = 0
@@ -169,14 +349,15 @@ class S3Backend(StorageBackend):
             return StorageStatus(
                 backend="s3",
                 bucket=self.bucket,
-                region=self.region,
+                region=region,
                 endpoint_url=self.endpoint_url,
                 root_prefix=self.root_prefix,
+                credential_source=self.credential_source,
                 total_files=total_files,
                 total_folders=len(folders),
                 total_bytes=total_bytes,
                 connected=True,
-                message="Connected to S3 bucket",
+                message=f"Connected to S3 bucket ({self.credential_source})",
             )
         except (ClientError, BotoCoreError) as exc:
             return StorageStatus(
@@ -185,6 +366,7 @@ class S3Backend(StorageBackend):
                 region=self.region,
                 endpoint_url=self.endpoint_url,
                 root_prefix=self.root_prefix,
+                credential_source=self.credential_source,
                 connected=False,
                 message=f"S3 connection error: {exc}",
             )
@@ -207,7 +389,11 @@ class S3Backend(StorageBackend):
             }
             if token:
                 params["ContinuationToken"] = token
-            resp = self.client.list_objects_v2(**params)
+            resp = self._exec(
+                "ListObjectsV2",
+                lambda p=params: self.client.list_objects_v2(**p),
+                key=prefix or "/",
+            )
 
             common_prefixes = resp.get("CommonPrefixes", [])
             contents = resp.get("Contents", [])
@@ -302,10 +488,15 @@ class S3Backend(StorageBackend):
         if self._folder_exists(target_path) or self._file_exists(target_path):
             raise FileExistsError(f"An item named '{clean_name}' already exists here.")
 
-        self.client.put_object(
-            Bucket=self.bucket,
-            Key=self._to_folder_key(target_path),
-            Body=b"",
+        folder_key = self._to_folder_key(target_path)
+        self._exec(
+            "PutObject",
+            lambda: self.client.put_object(
+                Bucket=self.bucket,
+                Key=folder_key,
+                Body=b"",
+            ),
+            key=folder_key,
         )
         return DriveItem(
             name=clean_name,
@@ -335,13 +526,21 @@ class S3Backend(StorageBackend):
 
         file_key = self._to_file_key(target_path)
         resolved_type = content_type or mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
-        self.client.upload_fileobj(
-            file_obj,
-            self.bucket,
-            file_key,
-            ExtraArgs={"ContentType": resolved_type},
+        self._exec(
+            "UploadFileObj",
+            lambda: self.client.upload_fileobj(
+                file_obj,
+                self.bucket,
+                file_key,
+                ExtraArgs={"ContentType": resolved_type},
+            ),
+            key=file_key,
         )
-        head = self.client.head_object(Bucket=self.bucket, Key=file_key)
+        head = self._exec(
+            "HeadObject",
+            lambda: self.client.head_object(Bucket=self.bucket, Key=file_key),
+            key=file_key,
+        )
         return DriveItem(
             name=clean_name,
             path=target_path,
@@ -356,7 +555,12 @@ class S3Backend(StorageBackend):
         norm = normalize_file_path(file_path)
         file_key = self._to_file_key(norm)
         try:
-            resp = self.client.get_object(Bucket=self.bucket, Key=file_key)
+            resp = self._exec(
+                "GetObject",
+                lambda: self.client.get_object(Bucket=self.bucket, Key=file_key),
+                key=file_key,
+                ignore_not_found=True,
+            )
         except ClientError as exc:
             if _is_not_found(exc):
                 raise FileNotFoundError(f"File '{norm}' not found.") from exc
@@ -423,9 +627,21 @@ class S3Backend(StorageBackend):
 
             src_key = self._to_file_key(source_path)
             dst_key = self._to_file_key(dest_path)
-            self.client.copy({"Bucket": self.bucket, "Key": src_key}, self.bucket, dst_key)
-            self.client.delete_object(Bucket=self.bucket, Key=src_key)
-            head = self.client.head_object(Bucket=self.bucket, Key=dst_key)
+            self._exec(
+                "CopyObject",
+                lambda: self.client.copy({"Bucket": self.bucket, "Key": src_key}, self.bucket, dst_key),
+                key=f"{src_key} -> {dst_key}",
+            )
+            self._exec(
+                "DeleteObject",
+                lambda: self.client.delete_object(Bucket=self.bucket, Key=src_key),
+                key=src_key,
+            )
+            head = self._exec(
+                "HeadObject",
+                lambda: self.client.head_object(Bucket=self.bucket, Key=dst_key),
+                key=dst_key,
+            )
             return DriveItem(
                 name=dest_name,
                 path=dest_path,
@@ -449,13 +665,25 @@ class S3Backend(StorageBackend):
         objects = self._list_all_keys(src_prefix)
 
         if not objects:
-            self.client.put_object(Bucket=self.bucket, Key=dst_prefix, Body=b"")
+            self._exec(
+                "PutObject",
+                lambda: self.client.put_object(Bucket=self.bucket, Key=dst_prefix, Body=b""),
+                key=dst_prefix,
+            )
         else:
             for obj in objects:
                 old_key = obj["Key"]
                 suffix = old_key[len(src_prefix) :]
                 new_key = f"{dst_prefix}{suffix}"
-                self.client.copy({"Bucket": self.bucket, "Key": old_key}, self.bucket, new_key)
+                self._exec(
+                    "CopyObject",
+                    lambda ok=old_key, nk=new_key: self.client.copy(
+                        {"Bucket": self.bucket, "Key": ok},
+                        self.bucket,
+                        nk,
+                    ),
+                    key=f"{old_key} -> {new_key}",
+                )
             self._delete_keys([obj["Key"] for obj in objects])
 
         return DriveItem(
@@ -471,7 +699,12 @@ class S3Backend(StorageBackend):
         if item_type == "file":
             if not self._file_exists(norm):
                 raise FileNotFoundError(f"File '{norm}' not found.")
-            self.client.delete_object(Bucket=self.bucket, Key=self._to_file_key(norm))
+            file_key = self._to_file_key(norm)
+            self._exec(
+                "DeleteObject",
+                lambda: self.client.delete_object(Bucket=self.bucket, Key=file_key),
+                key=file_key,
+            )
             return
 
         prefix = self._to_folder_key(norm)

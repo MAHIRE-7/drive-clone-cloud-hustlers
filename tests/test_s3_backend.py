@@ -238,3 +238,144 @@ def test_duplicate_and_invalid_names():
         backend.create_folder("", "../escape")
     with pytest.raises(InvalidPathError):
         backend.create_folder("", "bad/name")
+
+
+def test_bucket_only_config_uses_default_credential_chain(monkeypatch):
+    from app.config import Settings
+    from app.storage import s3_backend as s3_mod
+
+    captured: dict[str, Any] = {}
+
+    class FakeCreds:
+        method = "iam-role"
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            captured["session_kwargs"] = kwargs
+            self.region_name = "ap-south-1"
+
+        def get_credentials(self):
+            return FakeCreds()
+
+        def client(self, service_name, **kwargs):
+            captured["client_service"] = service_name
+            captured["client_kwargs"] = kwargs
+            return InMemoryS3Client("ec2-bucket")
+
+    monkeypatch.setattr(s3_mod.boto3, "Session", FakeSession)
+
+    cfg = Settings(
+        _env_file=None,
+        s3_bucket_name="ec2-bucket",
+        aws_access_key_id="",
+        aws_secret_access_key="",
+        aws_region="",
+    )
+    assert cfg.effective_backend == "s3"
+
+    _, region, cred_source = s3_mod.build_s3_client(
+        region=cfg.aws_region,
+        aws_access_key_id=cfg.aws_access_key_id,
+        aws_secret_access_key=cfg.aws_secret_access_key,
+    )
+    assert captured["session_kwargs"] == {}
+    assert region == "ap-south-1"
+    assert cred_source == "EC2 IAM Instance Role"
+
+
+def test_explicit_env_credentials_passed_to_session(monkeypatch):
+    from app.storage import s3_backend as s3_mod
+
+    captured: dict[str, Any] = {}
+
+    class FakeCreds:
+        method = "explicit"
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            captured["session_kwargs"] = kwargs
+            self.region_name = kwargs.get("region_name")
+
+        def get_credentials(self):
+            return FakeCreds()
+
+        def client(self, service_name, **kwargs):
+            return InMemoryS3Client("env-bucket")
+
+    monkeypatch.setattr(s3_mod.boto3, "Session", FakeSession)
+
+    _, region, cred_source = s3_mod.build_s3_client(
+        region="us-west-2",
+        aws_access_key_id="AKIA_TEST",
+        aws_secret_access_key="SECRET_TEST",
+        aws_session_token="TOKEN_TEST",
+    )
+    assert captured["session_kwargs"] == {
+        "region_name": "us-west-2",
+        "aws_access_key_id": "AKIA_TEST",
+        "aws_secret_access_key": "SECRET_TEST",
+        "aws_session_token": "TOKEN_TEST",
+    }
+    assert region == "us-west-2"
+    assert cred_source == "Explicit (.env / config)"
+
+
+def test_run_s3_test_roundtrip_and_failure():
+    from app.config import Settings
+    from app.models import S3TestRequest
+    from app.s3_test import run_s3_test
+
+    client = InMemoryS3Client("my-test-bucket")
+    cfg = Settings(_env_file=None, s3_bucket_name="my-test-bucket")
+
+    res = run_s3_test(
+        S3TestRequest(use_saved_config=True, run_write_test=True),
+        settings=cfg,
+        client=client,
+        credential_source_override="EC2 IAM Instance Role",
+    )
+    assert res.ok is True
+    assert res.bucket == "my-test-bucket"
+    assert res.credential_source == "EC2 IAM Instance Role"
+    assert len(res.steps) == 6
+    assert all(step.ok for step in res.steps)
+    # Probe objects must be cleaned up after test
+    assert client.objects == {}
+
+    # Missing/wrong bucket fails at HeadBucket
+    fail_res = run_s3_test(
+        S3TestRequest(bucket="wrong-bucket", use_saved_config=False),
+        settings=cfg,
+        client=client,
+        credential_source_override="EC2 IAM Instance Role",
+    )
+    assert fail_res.ok is False
+    assert fail_res.steps[-1].name == "Bucket Reachable (HeadBucket)"
+    assert fail_res.steps[-1].ok is False
+
+
+def test_s3_operations_emit_aws_logs_and_redact_secrets():
+    from app.aws_logs import clear_aws_logs, get_aws_logs, log_aws_event
+
+    clear_aws_logs()
+    backend, _ = make_backend()
+    backend.create_folder("", "LogsTest")
+    backend.upload_file("LogsTest", "hello.txt", io.BytesIO(b"hi"), "text/plain")
+    backend.status()
+
+    logs = get_aws_logs()
+    ops = [entry.operation for entry in logs]
+    assert "PutObject" in ops
+    assert "UploadFileObj" in ops
+    assert "HeadBucket" in ops
+
+    # Verify secret redaction
+    secret_entry = log_aws_event(
+        level="WARNING",
+        source="test",
+        operation="Check",
+        message="AWS_SECRET_ACCESS_KEY=supersecretvalue123 Signature=abc123==",
+    )
+    assert "supersecretvalue123" not in secret_entry.message
+    assert "abc123==" not in secret_entry.message
+    assert "[REDACTED]" in secret_entry.message

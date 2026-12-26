@@ -18,11 +18,14 @@ class Settings(BaseSettings):
 
     storage_backend: Literal["auto", "s3", "local"] = "auto"
 
-    # AWS S3 / S3-compatible configuration
+    # AWS S3 / S3-compatible configuration.
+    # Leave AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY empty to use OS env vars,
+    # ~/.aws/credentials, or an EC2 IAM Instance Role automatically.
     s3_bucket_name: str = ""
-    aws_region: str = "us-east-1"
+    aws_region: str = ""
     aws_access_key_id: str = ""
     aws_secret_access_key: str = ""
+    aws_session_token: str = ""
     s3_endpoint_url: str = ""
     s3_root_prefix: str = ""
 

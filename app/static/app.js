@@ -59,6 +59,27 @@
     previewMeta: document.getElementById("previewMeta"),
     previewDownloadLink: document.getElementById("previewDownloadLink"),
     previewBody: document.getElementById("previewBody"),
+    openS3TestBtn: document.getElementById("openS3TestBtn"),
+    s3TestModal: document.getElementById("s3TestModal"),
+    s3TestForm: document.getElementById("s3TestForm"),
+    testBucketInput: document.getElementById("testBucketInput"),
+    testRegionInput: document.getElementById("testRegionInput"),
+    testPrefixInput: document.getElementById("testPrefixInput"),
+    testEndpointInput: document.getElementById("testEndpointInput"),
+    testUseSavedCheckbox: document.getElementById("testUseSavedCheckbox"),
+    testWriteProbeCheckbox: document.getElementById("testWriteProbeCheckbox"),
+    testAccessKeyInput: document.getElementById("testAccessKeyInput"),
+    testSecretKeyInput: document.getElementById("testSecretKeyInput"),
+    runS3TestBtn: document.getElementById("runS3TestBtn"),
+    s3TestResults: document.getElementById("s3TestResults"),
+    awsLogsPanel: document.getElementById("awsLogsPanel"),
+    awsLogsCount: document.getElementById("awsLogsCount"),
+    awsLogsLevelFilter: document.getElementById("awsLogsLevelFilter"),
+    awsLogsAutoRefresh: document.getElementById("awsLogsAutoRefresh"),
+    awsLogsRefreshBtn: document.getElementById("awsLogsRefreshBtn"),
+    awsLogsClearBtn: document.getElementById("awsLogsClearBtn"),
+    awsLogsToggleBtn: document.getElementById("awsLogsToggleBtn"),
+    awsLogsBody: document.getElementById("awsLogsBody"),
     itemActionMenu: document.getElementById("itemActionMenu"),
     toastContainer: document.getElementById("toastContainer"),
   };
@@ -184,8 +205,10 @@
       renderBreadcrumbs();
       renderContent();
       refreshStatus();
+      refreshAwsLogs();
     } catch (err) {
       showToast(err.message, true);
+      refreshAwsLogs();
     }
   }
 
@@ -836,6 +859,195 @@
       showToast(err.message, true);
     }
   });
+
+  // Test S3 Modal
+  async function openS3TestModal() {
+    els.s3TestResults.classList.add("hidden");
+    els.s3TestResults.innerHTML = "";
+    els.testAccessKeyInput.value = "";
+    els.testSecretKeyInput.value = "";
+    openModal("s3TestModal");
+    try {
+      const cfg = await apiFetch("/api/s3/config");
+      els.testBucketInput.value = cfg.bucket || "";
+      els.testRegionInput.value = cfg.region || "";
+      els.testPrefixInput.value = cfg.root_prefix || "";
+      els.testEndpointInput.value = cfg.endpoint_url || "";
+    } catch (_) {}
+  }
+
+  function renderS3TestResults(result) {
+    els.s3TestResults.classList.remove("hidden");
+    els.s3TestResults.innerHTML = "";
+
+    const summary = document.createElement("div");
+    summary.className = `s3-test-summary ${result.ok ? "pass" : "fail"}`;
+    summary.textContent = result.summary;
+    els.s3TestResults.appendChild(summary);
+
+    const meta = document.createElement("div");
+    meta.className = "step-detail";
+    meta.textContent = `Bucket: ${result.bucket} · Region: ${result.region || "auto"} · Credentials: ${result.credential_source}`;
+    els.s3TestResults.appendChild(meta);
+
+    result.steps.forEach((step) => {
+      const row = document.createElement("div");
+      row.className = "s3-test-step";
+
+      const badge = document.createElement("span");
+      badge.className = `step-badge ${step.ok ? "pass" : "fail"}`;
+      badge.textContent = step.ok ? "PASS" : "FAIL";
+
+      const text = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = step.duration_ms ? `${step.name} (${step.duration_ms} ms): ` : `${step.name}: `;
+      const detail = document.createElement("span");
+      detail.className = "step-detail";
+      detail.textContent = step.detail;
+      text.appendChild(title);
+      text.appendChild(detail);
+
+      row.appendChild(badge);
+      row.appendChild(text);
+      els.s3TestResults.appendChild(row);
+    });
+  }
+
+  els.openS3TestBtn.addEventListener("click", openS3TestModal);
+
+  els.s3TestForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.runS3TestBtn.disabled = true;
+    els.runS3TestBtn.textContent = "Testing...";
+    try {
+      const result = await apiFetch("/api/s3/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bucket: els.testBucketInput.value.trim(),
+          region: els.testRegionInput.value.trim(),
+          root_prefix: els.testPrefixInput.value.trim(),
+          endpoint_url: els.testEndpointInput.value.trim(),
+          aws_access_key_id: els.testAccessKeyInput.value.trim(),
+          aws_secret_access_key: els.testSecretKeyInput.value.trim(),
+          use_saved_config: els.testUseSavedCheckbox.checked,
+          run_write_test: els.testWriteProbeCheckbox.checked,
+        }),
+      });
+      renderS3TestResults(result);
+      refreshAwsLogs();
+    } catch (err) {
+      showToast(err.message, true);
+      refreshAwsLogs();
+    } finally {
+      els.runS3TestBtn.disabled = false;
+      els.runS3TestBtn.textContent = "Run S3 Test";
+    }
+  });
+
+  // AWS Logs Dashboard Panel
+  async function refreshAwsLogs() {
+    try {
+      const level = els.awsLogsLevelFilter.value;
+      const qs = level ? `?limit=200&level=${encodeURIComponent(level)}` : "?limit=200";
+      const data = await apiFetch(`/api/logs${qs}`);
+      const logs = data.logs || [];
+      els.awsLogsCount.textContent = String(logs.length);
+
+      if (logs.length === 0) {
+        els.awsLogsBody.innerHTML = `<div class="aws-logs-empty">No AWS logs recorded yet.</div>`;
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      logs.forEach((entry) => {
+        const line = document.createElement("div");
+        line.className = "aws-log-line";
+
+        const timeSpan = document.createElement("span");
+        timeSpan.className = "aws-log-time";
+        const dt = new Date(entry.timestamp);
+        timeSpan.textContent = Number.isNaN(dt.getTime())
+          ? entry.timestamp
+          : dt.toLocaleTimeString(undefined, { hour12: false });
+
+        const lvlSpan = document.createElement("span");
+        lvlSpan.className = `aws-log-lvl ${entry.level}`;
+        lvlSpan.textContent = `[${entry.level}]`;
+
+        const srcSpan = document.createElement("span");
+        srcSpan.className = "aws-log-src";
+        srcSpan.textContent = `[${entry.source}]`;
+
+        const opSpan = document.createElement("span");
+        opSpan.className = "aws-log-op";
+        opSpan.textContent = entry.operation;
+
+        line.appendChild(timeSpan);
+        line.appendChild(lvlSpan);
+        line.appendChild(srcSpan);
+        line.appendChild(opSpan);
+
+        if (entry.bucket || entry.key) {
+          const targetSpan = document.createElement("span");
+          targetSpan.className = "aws-log-target";
+          const b = entry.bucket ? `s3://${entry.bucket}` : "";
+          const k = entry.key ? (b ? `/${entry.key}` : entry.key) : "";
+          targetSpan.textContent = `${b}${k}`;
+          line.appendChild(targetSpan);
+        }
+
+        const msgSpan = document.createElement("span");
+        msgSpan.className = "aws-log-msg";
+        msgSpan.textContent = `— ${entry.message}`;
+        line.appendChild(msgSpan);
+
+        const metaParts = [];
+        if (entry.duration_ms != null) metaParts.push(`${entry.duration_ms}ms`);
+        if (entry.error_code) metaParts.push(`code=${entry.error_code}`);
+        if (entry.request_id) metaParts.push(`req=${entry.request_id}`);
+        if (metaParts.length > 0) {
+          const metaSpan = document.createElement("span");
+          metaSpan.className = "aws-log-meta";
+          metaSpan.textContent = `(${metaParts.join(", ")})`;
+          line.appendChild(metaSpan);
+        }
+
+        frag.appendChild(line);
+      });
+
+      const wasAtBottom =
+        els.awsLogsBody.scrollHeight - els.awsLogsBody.scrollTop - els.awsLogsBody.clientHeight < 24;
+      els.awsLogsBody.innerHTML = "";
+      els.awsLogsBody.appendChild(frag);
+      if (wasAtBottom) {
+        els.awsLogsBody.scrollTop = els.awsLogsBody.scrollHeight;
+      }
+    } catch (_) {}
+  }
+
+  els.awsLogsLevelFilter.addEventListener("change", refreshAwsLogs);
+  els.awsLogsRefreshBtn.addEventListener("click", refreshAwsLogs);
+
+  els.awsLogsClearBtn.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/logs", { method: "DELETE" });
+      await refreshAwsLogs();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  els.awsLogsToggleBtn.addEventListener("click", () => {
+    const collapsed = els.awsLogsPanel.classList.toggle("collapsed");
+    els.awsLogsToggleBtn.textContent = collapsed ? "Expand" : "Collapse";
+  });
+
+  setInterval(() => {
+    if (els.awsLogsAutoRefresh.checked && !els.awsLogsPanel.classList.contains("collapsed")) {
+      refreshAwsLogs();
+    }
+  }, 3000);
 
   // Drag & Drop on Drive canvas
   let dragDepth = 0;

@@ -73,6 +73,7 @@
         <div class="storage-bucket" id="storageBucket">-</div>
         <div class="storage-stats" id="storageStats">0 folders · 0 files · 0 B</div>
         <div class="storage-note" id="storageMessage"></div>
+        <button class="btn-secondary btn-sm" id="openS3TestBtn" type="button">Test S3 Connection</button>
       </div>
     </aside>
 
@@ -156,6 +157,34 @@
           </div>
         </div>
       </main>
+
+      <!-- AWS Logs Dashboard Panel -->
+      <section class="aws-logs-panel" id="awsLogsPanel" aria-label="AWS S3 Logs">
+        <div class="aws-logs-header">
+          <div class="aws-logs-title-group">
+            <span class="aws-logs-title">AWS S3 Logs</span>
+            <span class="aws-logs-badge" id="awsLogsCount">0</span>
+          </div>
+          <div class="aws-logs-controls">
+            <select class="aws-logs-select" id="awsLogsLevelFilter" aria-label="Filter AWS logs by level">
+              <option value="">All levels</option>
+              <option value="INFO">INFO</option>
+              <option value="WARNING">WARNING</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+            <label class="aws-logs-auto">
+              <input type="checkbox" id="awsLogsAutoRefresh" checked />
+              <span>Live</span>
+            </label>
+            <button class="btn-logs" id="awsLogsRefreshBtn" type="button">Refresh</button>
+            <button class="btn-logs" id="awsLogsClearBtn" type="button">Clear</button>
+            <button class="btn-logs" id="awsLogsToggleBtn" type="button">Collapse</button>
+          </div>
+        </div>
+        <div class="aws-logs-body" id="awsLogsBody">
+          <div class="aws-logs-empty">No AWS logs recorded yet.</div>
+        </div>
+      </section>
     </div>
   </div>
 
@@ -252,6 +281,73 @@
         </div>
       </div>
       <div class="modal-body preview-body" id="previewBody"></div>
+    </div>
+  </div>
+
+  <!-- Test S3 Modal -->
+  <div class="modal-backdrop hidden" id="s3TestModal">
+    <div class="modal modal-s3-test">
+      <div class="modal-header">
+        <h3>Test S3 Connection</h3>
+        <button class="icon-btn" data-close-modal="s3TestModal" type="button">&times;</button>
+      </div>
+      <form id="s3TestForm">
+        <div class="modal-body s3-test-body">
+          <p class="field-hint">
+            Leave Access Key &amp; Secret Key blank to authenticate via OS environment variables,
+            <code>~/.aws</code>, or an <strong>EC2 IAM Instance Role</strong> (with only <code>S3_BUCKET_NAME</code> set).
+          </p>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="testBucketInput">S3 Bucket Name</label>
+              <input class="text-input" id="testBucketInput" type="text" placeholder="my-drive-bucket" required />
+            </div>
+            <div>
+              <label class="field-label" for="testRegionInput">AWS Region (optional)</label>
+              <input class="text-input" id="testRegionInput" type="text" placeholder="Auto-detect (or e.g. us-east-1)" />
+            </div>
+            <div>
+              <label class="field-label" for="testPrefixInput">Root Prefix (optional)</label>
+              <input class="text-input" id="testPrefixInput" type="text" placeholder="e.g. drive" />
+            </div>
+            <div>
+              <label class="field-label" for="testEndpointInput">Custom Endpoint URL (optional)</label>
+              <input class="text-input" id="testEndpointInput" type="text" placeholder="e.g. http://localhost:9000" />
+            </div>
+          </div>
+
+          <div class="checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="testUseSavedCheckbox" checked />
+              <span>Use saved <code>.env</code> credentials if keys below are blank</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="testWriteProbeCheckbox" checked />
+              <span>Run folder/file write, read &amp; cleanup probe</span>
+            </label>
+          </div>
+
+          <details class="optional-creds">
+            <summary>Optional: override with explicit AWS keys</summary>
+            <div class="form-grid" style="margin-top: 10px;">
+              <div>
+                <label class="field-label" for="testAccessKeyInput">AWS Access Key ID</label>
+                <input class="text-input" id="testAccessKeyInput" type="text" autocomplete="off" placeholder="Leave blank for IAM Role / env" />
+              </div>
+              <div>
+                <label class="field-label" for="testSecretKeyInput">AWS Secret Access Key</label>
+                <input class="text-input" id="testSecretKeyInput" type="password" autocomplete="off" placeholder="Leave blank for IAM Role / env" />
+              </div>
+            </div>
+          </details>
+
+          <div class="s3-test-results hidden" id="s3TestResults"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-secondary" data-close-modal="s3TestModal" type="button">Close</button>
+          <button class="btn-primary" id="runS3TestBtn" type="submit">Run S3 Test</button>
+        </div>
+      </form>
     </div>
   </div>
 

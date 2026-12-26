@@ -120,3 +120,79 @@ def test_upload_size_limit(client: TestClient):
         files=[("files", ("big.bin", oversized, "application/octet-stream"))],
     )
     assert res.status_code == 413
+
+
+def test_s3_config_and_test_endpoint(client: TestClient, monkeypatch):
+    from app import main as app_main
+    from app.models import S3TestResponse, S3TestStep
+
+    cfg_res = client.get("/api/s3/config")
+    assert cfg_res.status_code == 200
+    assert cfg_res.json()["has_explicit_keys"] is False
+
+    def fake_run_s3_test(payload, settings=None):
+        return S3TestResponse(
+            ok=True,
+            bucket=payload.bucket or "ec2-bucket",
+            region="us-east-1",
+            credential_source="EC2 IAM Instance Role",
+            summary="All S3 checks passed.",
+            steps=[
+                S3TestStep(
+                    name="Resolve AWS Credentials",
+                    ok=True,
+                    detail="Using EC2 IAM Instance Role",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(app_main, "run_s3_test", fake_run_s3_test)
+    test_res = client.post(
+        "/api/s3/test",
+        json={"bucket": "ec2-bucket", "use_saved_config": True, "run_write_test": True},
+    )
+    assert test_res.status_code == 200
+    body = test_res.json()
+    assert body["ok"] is True
+    assert body["credential_source"] == "EC2 IAM Instance Role"
+
+
+def test_aws_logs_endpoints_and_dashboard(client: TestClient):
+    from app.aws_logs import clear_aws_logs, log_aws_event
+
+    clear_aws_logs()
+    log_aws_event(
+        level="INFO",
+        source="s3.api",
+        operation="HeadBucket",
+        bucket="demo-bucket",
+        duration_ms=12.4,
+        message="HeadBucket OK",
+    )
+    log_aws_event(
+        level="ERROR",
+        source="s3.api",
+        operation="PutObject",
+        bucket="demo-bucket",
+        key="docs/a.txt",
+        error_code="AccessDenied",
+        message="Access Denied",
+    )
+
+    all_logs = client.get("/api/logs")
+    assert all_logs.status_code == 200
+    assert all_logs.json()["total"] == 2
+
+    err_logs = client.get("/api/logs", params={"level": "ERROR"})
+    assert err_logs.status_code == 200
+    assert err_logs.json()["total"] == 1
+    assert err_logs.json()["logs"][0]["error_code"] == "AccessDenied"
+
+    clr = client.delete("/api/logs")
+    assert clr.status_code == 204
+    assert client.get("/api/logs").json()["total"] == 0
+
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "awsLogsPanel" in page.text
+    assert "AWS S3 Logs" in page.text

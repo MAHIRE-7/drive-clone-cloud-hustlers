@@ -303,7 +303,8 @@ body {
 .drive-canvas {
   position: relative;
   flex: 1;
-  margin: 0 16px 16px 0;
+  min-height: 0;
+  margin: 0 16px 10px 0;
   padding: 18px 24px 28px;
   background: var(--bg-surface);
   border-radius: var(--radius-lg);
@@ -832,6 +833,274 @@ body {
 }
 
 /* Toast notifications */
+.btn-sm {
+  padding: 6px 12px;
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.modal-s3-test {
+  max-width: 580px;
+  max-height: 90vh;
+}
+
+.s3-test-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.checkbox-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.optional-creds {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--bg-shell);
+}
+
+.optional-creds summary {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.s3-test-results {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  background: var(--bg-shell);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.s3-test-summary {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+}
+
+.s3-test-summary.pass {
+  background: #e6f4ea;
+  color: #137333;
+}
+
+.s3-test-summary.fail {
+  background: #fce8e6;
+  color: var(--danger);
+}
+
+.s3-test-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.step-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.step-badge.pass {
+  background: #e6f4ea;
+  color: #137333;
+}
+
+.step-badge.fail {
+  background: #fce8e6;
+  color: var(--danger);
+}
+
+.step-detail {
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+/* AWS Logs Panel */
+.aws-logs-panel {
+  margin: 0 16px 14px 0;
+  border-radius: var(--radius-md);
+  border: 1px solid #2d333b;
+  background: #0d1117;
+  color: #e6edf3;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.aws-logs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: #161b22;
+  border-bottom: 1px solid #2d333b;
+  flex-wrap: wrap;
+}
+
+.aws-logs-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.aws-logs-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #f0f6fc;
+}
+
+.aws-logs-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #21262d;
+  color: #8b949e;
+}
+
+.aws-logs-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.aws-logs-select {
+  background: #0d1117;
+  color: #e6edf3;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.aws-logs-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #8b949e;
+  cursor: pointer;
+}
+
+.btn-logs {
+  background: #21262d;
+  color: #c9d1d9;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.btn-logs:hover {
+  background: #30363d;
+  color: #ffffff;
+}
+
+.aws-logs-body {
+  height: 165px;
+  overflow-y: auto;
+  padding: 8px 12px;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.aws-logs-panel.collapsed .aws-logs-body {
+  display: none;
+}
+
+.aws-logs-empty {
+  color: #8b949e;
+  padding: 8px 2px;
+}
+
+.aws-log-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0;
+  border-bottom: 1px solid rgba(48, 54, 61, 0.35);
+}
+
+.aws-log-time {
+  color: #8b949e;
+}
+
+.aws-log-lvl {
+  font-weight: 700;
+}
+
+.aws-log-lvl.INFO {
+  color: #58a6ff;
+}
+
+.aws-log-lvl.WARNING {
+  color: #d29922;
+}
+
+.aws-log-lvl.ERROR {
+  color: #f85149;
+}
+
+.aws-log-src {
+  color: #7ee787;
+}
+
+.aws-log-op {
+  color: #d2a8ff;
+  font-weight: 600;
+}
+
+.aws-log-target {
+  color: #79c0ff;
+}
+
+.aws-log-msg {
+  color: #e6edf3;
+}
+
+.aws-log-meta {
+  color: #8b949e;
+}
+
 .toast-container {
   position: fixed;
   bottom: 20px;
@@ -864,6 +1133,9 @@ body {
     border-bottom: 1px solid var(--border-color);
   }
   .drive-canvas {
+    margin: 0 10px 10px;
+  }
+  .aws-logs-panel {
     margin: 0 10px 12px;
   }
 }

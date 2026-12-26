@@ -12,16 +12,21 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from app.aws_logs import clear_aws_logs, get_aws_logs
 from app.config import Settings, get_settings
 from app.models import (
+    AwsLogsResponse,
     CreateFolderRequest,
     DriveItem,
     ListResponse,
     MoveRequest,
     RenameRequest,
+    S3TestRequest,
+    S3TestResponse,
     SearchResponse,
     StorageStatus,
 )
+from app.s3_test import run_s3_test
 from app.storage import get_storage_backend
 from app.storage.base import (
     InvalidPathError,
@@ -268,3 +273,46 @@ def api_search(
         return SearchResponse(query=q, items=items)
     except Exception as exc:
         raise _handle_storage_error(exc) from exc
+
+
+@app.get("/api/s3/config")
+def api_s3_config(settings: Settings = Depends(get_settings)) -> dict[str, object]:
+    """Return non-secret S3 configuration hints for the S3 Test modal."""
+    bucket = settings.s3_bucket_name.strip()
+    if bucket == "your-drive-bucket-name":
+        bucket = ""
+    return {
+        "bucket": bucket,
+        "region": settings.aws_region.strip(),
+        "endpoint_url": settings.s3_endpoint_url.strip(),
+        "root_prefix": settings.s3_root_prefix.strip(),
+        "has_explicit_keys": bool(
+            settings.aws_access_key_id.strip() and settings.aws_secret_access_key.strip()
+        ),
+    }
+
+
+@app.post("/api/s3/test", response_model=S3TestResponse)
+def api_s3_test(
+    payload: S3TestRequest,
+    settings: Settings = Depends(get_settings),
+) -> S3TestResponse:
+    """Run S3 connectivity and permission diagnostics."""
+    return run_s3_test(payload, settings=settings)
+
+
+@app.get("/api/logs", response_model=AwsLogsResponse)
+def api_get_logs(
+    limit: int = Query(default=200, ge=1, le=500),
+    level: str | None = Query(default=None),
+    since_id: int = Query(default=0, ge=0),
+) -> AwsLogsResponse:
+    """Return buffered AWS/S3 logs for the dashboard log viewer."""
+    logs = get_aws_logs(limit=limit, level=level, since_id=since_id)
+    return AwsLogsResponse(logs=logs, total=len(logs))
+
+
+@app.delete("/api/logs", status_code=status.HTTP_204_NO_CONTENT)
+def api_clear_logs() -> None:
+    """Clear the in-memory AWS/S3 dashboard log buffer."""
+    clear_aws_logs()
