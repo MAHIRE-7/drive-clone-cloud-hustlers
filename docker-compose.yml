@@ -1,0 +1,36 @@
+# CloudDrive S3 - Docker Compose configuration
+#
+# AWS Authentication:
+#   Static AWS credentials (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY) are
+#   intentionally NOT passed here. On EC2, attach an IAM Instance Role with
+#   S3 permissions to the instance and boto3 will discover it automatically.
+#
+# EC2 IMDSv2 tip:
+#   If your EC2 instance enforces IMDSv2 (default), set the metadata hop limit
+#   to 2 so this container can reach the instance role endpoint (169.254.169.254):
+#     aws ec2 modify-instance-metadata-options --instance-id <INSTANCE_ID> --http-put-response-hop-limit 2
+
+services:
+  clouddrive:
+    build: .
+    container_name: clouddrive-s3
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      # "auto" uses S3 when S3_BUCKET_NAME is set, or local fallback otherwise
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-auto}
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME:-}
+      AWS_REGION: ${AWS_REGION:-}
+      S3_ROOT_PREFIX: ${S3_ROOT_PREFIX:-}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      LOCAL_STORAGE_DIR: /app/local_s3_data
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8000
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+    volumes:
+      # Persists files only when running in local fallback mode (no S3 bucket set)
+      - local_s3_data:/app/local_s3_data
+
+volumes:
+  local_s3_data:

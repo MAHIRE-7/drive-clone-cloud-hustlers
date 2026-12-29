@@ -66,7 +66,11 @@ def build_s3_client(
     aws_session_token: str = "",
     endpoint_url: str = "",
 ) -> tuple[Any, str | None, str]:
-    """Build a boto3 S3 client supporting explicit keys, env vars, and EC2 IAM roles."""
+    """Build a boto3 S3 client using the EC2 IAM Instance Role (or default AWS chain).
+
+    When access keys are left empty (recommended), boto3 automatically resolves
+    credentials in standard order: OS env vars -> ~/.aws -> EC2 IAM Instance Role.
+    """
     install_aws_sdk_log_bridge()
 
     session_kwargs: dict[str, Any] = {}
@@ -74,6 +78,8 @@ def build_s3_client(
     if clean_region:
         session_kwargs["region_name"] = clean_region
 
+    # Only pass explicit keys if supplied programmatically (e.g. unit tests / modal override).
+    # In production on EC2, these stay empty so the attached IAM Instance Role is used.
     key_id = aws_access_key_id.strip()
     secret = aws_secret_access_key.strip()
     token = aws_session_token.strip()
@@ -246,6 +252,7 @@ class S3Backend(StorageBackend):
             raise
 
     def _folder_exists(self, folder_path: str) -> bool:
+        """Check if a folder prefix exists by listing at most 1 matching S3 object."""
         norm = normalize_folder_path(folder_path)
         if not norm:
             return True
@@ -262,11 +269,13 @@ class S3Backend(StorageBackend):
         return bool(resp.get("Contents") or resp.get("CommonPrefixes"))
 
     def _list_all_keys(self, prefix: str) -> list[dict[str, Any]]:
+        """List every S3 object under prefix, handling pagination (1,000 keys per page)."""
         objects: list[dict[str, Any]] = []
         token: str | None = None
         while True:
             params: dict[str, Any] = {"Bucket": self.bucket, "Prefix": prefix}
             if token:
+                # Pass NextContinuationToken from the previous response to fetch the next page.
                 params["ContinuationToken"] = token
             resp = self._exec(
                 "ListObjectsV2",
@@ -280,6 +289,7 @@ class S3Backend(StorageBackend):
         return objects
 
     def _delete_keys(self, keys: list[str]) -> None:
+        """Delete S3 objects in batches of 1,000 (the maximum allowed per DeleteObjects call)."""
         for idx in range(0, len(keys), 1000):
             chunk = keys[idx : idx + 1000]
             self._exec(
@@ -292,7 +302,11 @@ class S3Backend(StorageBackend):
             )
 
     def ensure_folder(self, folder_path: str) -> None:
-        """Ensure folder_path and all of its parent folder markers exist in S3."""
+        """Ensure folder_path and all of its parent folder markers exist in S3.
+
+        S3 is a flat object store with no real directories, so we represent each
+        folder with a zero-byte marker object whose key ends in '/'.
+        """
         norm = normalize_folder_path(folder_path)
         if not norm:
             return
@@ -371,6 +385,11 @@ class S3Backend(StorageBackend):
                 message=f"S3 connection error: {exc}",
             )
 
+    # ------------------------------------------------------------------
+    # LIST FILES & FOLDERS IN S3
+    # Uses ListObjectsV2 with Prefix + Delimiter="/" so S3 behaves like
+    # a hierarchical folder tree (CommonPrefixes = subfolders, Contents = files).
+    # ------------------------------------------------------------------
     def list_folder(self, folder_path: str = "") -> ListResponse:
         norm = normalize_folder_path(folder_path)
         prefix = self._to_folder_key(norm)
@@ -380,6 +399,7 @@ class S3Backend(StorageBackend):
         seen_folders: set[str] = set()
         found_any = False
 
+        # Paginate through S3 results (max 1,000 items per ListObjectsV2 call).
         token: str | None = None
         while True:
             params: dict[str, Any] = {
@@ -400,6 +420,7 @@ class S3Backend(StorageBackend):
             if common_prefixes or contents:
                 found_any = True
 
+            # Each CommonPrefix represents one immediate subfolder under `prefix`.
             for cp in common_prefixes:
                 sub_rel = self._strip_root(cp["Prefix"]).rstrip("/")
                 if not sub_rel or sub_rel in seen_folders:
@@ -414,6 +435,7 @@ class S3Backend(StorageBackend):
                     )
                 )
 
+            # Each item in Contents is an S3 object; skip zero-byte folder markers ending in "/".
             for obj in contents:
                 key = obj["Key"]
                 if key == prefix or key.endswith("/"):
@@ -453,6 +475,11 @@ class S3Backend(StorageBackend):
             total_files=len(files),
         )
 
+    # ------------------------------------------------------------------
+    # LIST ALL FOLDERS (used by the Move destination picker)
+    # Scans all keys under the root prefix and infers folder paths from
+    # both explicit "folder/" markers and parent prefixes of nested files.
+    # ------------------------------------------------------------------
     def list_all_folders(self) -> list[DriveItem]:
         objects = self._list_all_keys(self._root_key_prefix)
         folder_paths: set[str] = set()
@@ -478,6 +505,10 @@ class S3Backend(StorageBackend):
         ]
         return items
 
+    # ------------------------------------------------------------------
+    # CREATE FOLDER IN S3
+    # Pushes a zero-byte marker object ending in "/" (e.g. "Docs/").
+    # ------------------------------------------------------------------
     def create_folder(self, parent_path: str, name: str) -> DriveItem:
         norm_parent = normalize_folder_path(parent_path)
         clean_name = validate_item_name(name)
@@ -506,6 +537,12 @@ class S3Backend(StorageBackend):
             last_modified=datetime.now(timezone.utc),
         )
 
+    # ------------------------------------------------------------------
+    # PUSH / UPLOAD A FILE TO S3
+    # Streams the uploaded file object straight to S3 with upload_fileobj()
+    # (which handles automatic multipart upload for large files and keeps
+    # memory usage low), preserving its MIME ContentType for browser previews.
+    # ------------------------------------------------------------------
     def upload_file(
         self,
         folder_path: str,
@@ -526,6 +563,7 @@ class S3Backend(StorageBackend):
 
         file_key = self._to_file_key(target_path)
         resolved_type = content_type or mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
+        # Push the file stream into the S3 bucket under `file_key`.
         self._exec(
             "UploadFileObj",
             lambda: self.client.upload_fileobj(
@@ -536,6 +574,7 @@ class S3Backend(StorageBackend):
             ),
             key=file_key,
         )
+        # Fetch final object metadata (exact size, ContentType, LastModified) from S3.
         head = self._exec(
             "HeadObject",
             lambda: self.client.head_object(Bucket=self.bucket, Key=file_key),
@@ -551,6 +590,10 @@ class S3Backend(StorageBackend):
             last_modified=head.get("LastModified"),
         )
 
+    # ------------------------------------------------------------------
+    # DOWNLOAD / PREVIEW A FILE FROM S3
+    # Streams object bytes in 64 KB chunks so large files don't fill RAM.
+    # ------------------------------------------------------------------
     def open_file(self, file_path: str) -> FileStream:
         norm = normalize_file_path(file_path)
         file_key = self._to_file_key(norm)
@@ -615,6 +658,7 @@ class S3Backend(StorageBackend):
         dest_name: str,
         item_type: str,
     ) -> DriveItem:
+        """Rename or move an item in S3 via CopyObject + DeleteObject (no native rename)."""
         dest_path = f"{dest_folder}/{dest_name}" if dest_folder else dest_name
         if dest_path == source_path:
             raise InvalidPathError("Source and destination paths are identical.")

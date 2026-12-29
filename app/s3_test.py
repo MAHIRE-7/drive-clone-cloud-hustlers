@@ -356,6 +356,8 @@ def cli_main() -> int:
         mark = "[PASS]" if step.ok else "[FAIL]"
         timing = f" ({step.duration_ms} ms)" if step.duration_ms else ""
         print(f"  {mark} {step.name}{timing}: {step.detail}")
+    if result.ok:
+        print("\nIt was a pleasure! Champ, you did it - S3 is verified and you passed Level 1!")
     return 0 if result.ok else 1
 
 

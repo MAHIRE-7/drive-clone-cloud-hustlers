@@ -1,78 +1,50 @@
-# CloudDrive S3 (Python)
+# CloudDrive S3
 
-A Google Drive–style web application built with **Python**, **FastAPI**, and **AWS S3** (`boto3`) for storing folders and files directly in an S3 bucket (with a built-in local S3 simulator for instant offline/dev testing).
+A clean, beginner-friendly **Google Drive clone built around AWS S3** using **Python**, **FastAPI**, **boto3**, and **Docker**.
 
-## Features
-
-- **S3 Bucket Storage**:
-  - Folders stored as S3 prefixes with zero-byte folder markers (`folder/`).
-  - Files stored as S3 objects with preserved MIME `Content-Type`.
-  - Supports **AWS S3** as well as S3-compatible providers (**MinIO**, **LocalStack**, **Cloudflare R2**, **DigitalOcean Spaces**) via `S3_ENDPOINT_URL`.
-  - Optional `S3_ROOT_PREFIX` to isolate Drive data inside a bucket subfolder.
-- **Drive Operations**:
-  - Create nested folders and navigate with breadcrumbs.
-  - Drag-and-drop multi-file upload and full **folder upload** (preserving directory structure).
-  - In-browser file preview (images, PDFs, audio, video, code/text/JSON/Markdown) and attachment download.
-  - Rename, move across folders, search by name, and delete files or folders recursively.
-  - Grid and List views with real-time bucket storage summary.
-- **S3 Diagnostics & AWS Logs Dashboard**:
-  - Live **AWS S3 Logs** panel on the dashboard showing credential resolution, S3 API operations, latencies, request IDs, and error codes.
-  - Built-in **Test S3 Connection** modal and `--test-s3` CLI check.
-- **Local Dev Mode**:
-  - When `S3_BUCKET_NAME` is not set (or `STORAGE_BACKEND=local`), automatically uses `./local_s3_data` so you can test everything immediately without AWS credentials.
-
-## Quick Start
-
-1. **Install dependencies** (already installed if `uv sync` was run):
-   ```powershell
-   uv sync
-   ```
-
-2. **Configure S3 (optional for local dev)**:
-   Copy `.env.example` to `.env`:
-   - **On EC2 with an IAM Instance Role** (or OS AWS env / `~/.aws`): only pass `S3_BUCKET_NAME`:
-     ```env
-     S3_BUCKET_NAME=my-drive-bucket
-     ```
-   - **With explicit AWS keys**:
-     ```env
-     S3_BUCKET_NAME=my-drive-bucket
-     AWS_REGION=us-east-1
-     AWS_ACCESS_KEY_ID=your-access-key
-     AWS_SECRET_ACCESS_KEY=your-secret-key
-     # Optional for MinIO / LocalStack / R2:
-     # S3_ENDPOINT_URL=http://localhost:9000
-     # Optional prefix inside bucket:
-     # S3_ROOT_PREFIX=drive
-     ```
-
-3. **Test S3 Connection (optional)**:
-   - Via CLI (works with `.env` keys, OS env vars, or EC2 IAM Instance Role):
-     ```powershell
-     uv run python main.py --test-s3
-     ```
-   - Or click **Test S3 Connection** in the sidebar inside the web UI.
-
-4. **Run the server**:
-   ```powershell
-   uv run python main.py
-   ```
-   Open http://127.0.0.1:8000 in your browser.
-
-5. **Run tests**:
-   ```powershell
-   uv run pytest
-   ```
+This project demonstrates how to use an **S3 bucket** as real cloud storage for a web application—uploading files, simulating folders, listing contents with pagination, streaming downloads/previews, renaming/moving/deleting objects, and authenticating securely with an **EC2 IAM Instance Role** (no hardcoded AWS access keys in `.env`).
 
 ---
 
-## EC2 Setup & Installation Guide (IAM Instance Role)
+## How AWS S3 Is Used in This Project
 
-Follow these steps to deploy **CloudDrive S3** on an AWS EC2 instance using an **IAM Instance Role** (no static AWS access keys needed in `.env`).
+S3 is a flat **object store** (not a traditional filesystem). Here is how every Drive action maps to an AWS S3 API call in [`app/storage/s3_backend.py`](app/storage/s3_backend.py):
 
-### 1. Attach an IAM Role to Your EC2 Instance
+| Drive Feature | S3 API (`boto3`) | How We Handle It |
+| --- | --- | --- |
+| **List files & folders** | `list_objects_v2` | Uses `Prefix` + `Delimiter="/"` so S3 returns subfolders in `CommonPrefixes` and files in `Contents`. Handles pagination automatically via `ContinuationToken` (max 1,000 objects per page). |
+| **Push / upload files** | `upload_fileobj` + `head_object` | Streams the uploaded file straight into S3 (automatic multipart upload for larger files), preserves its MIME `ContentType` for browser previews, then fetches final metadata with `head_object`. |
+| **Create folders** | `put_object` | S3 has no real folders, so we push a **zero-byte marker object** whose key ends in `/` (e.g., `Projects/2026/`). |
+| **Download / preview** | `get_object` | Streams object bytes in `64 KB` chunks so large files do not fill server RAM. |
+| **Rename / move** | `copy` + `delete_object` | S3 has no native rename, so files/folders are copied to the new key and then the old key is deleted. |
+| **Delete file / folder** | `delete_object` / `delete_objects` | Deletes single files directly or recursively deletes folders in batches of up to 1,000 keys (S3's per-request limit). |
+| **Bucket status & health** | `head_bucket` | Checks connectivity and auto-detects the bucket region from `x-amz-bucket-region`. |
 
-Create an IAM Role for **EC2** and attach an inline or managed policy granting access to your S3 bucket (replace `my-drive-bucket` with your bucket name):
+### Where to Read the S3 Code
+
+- [`app/storage/s3_backend.py`](app/storage/s3_backend.py) — All S3 calls (`list_folder`, `upload_file`, `create_folder`, `open_file`, `_relocate`, `delete_item`, `search`), clearly commented.
+- [`app/main.py`](app/main.py) — FastAPI routes (`/api/items`, `/api/files/upload`, `/api/files/download`, `/api/files/preview`, etc.) and startup deployment banner.
+- [`app/s3_test.py`](app/s3_test.py) — End-to-end S3 diagnostic runner (`--test-s3` CLI and web modal).
+- [`app/aws_logs.py`](app/aws_logs.py) — Live dashboard log buffer that records S3 operations, latency, request IDs, and errors (with automatic secret redaction).
+- [`app/config.py`](app/config.py) — Environment settings loaded cleanly via `pydantic-settings`.
+
+---
+
+## How AWS Authentication Works (IAM Role — No Keys in `.env`)
+
+Static AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) are **intentionally omitted** from `.env.example` and `docker-compose.yml`.
+
+When `boto3.Session()` is created without explicit keys, it automatically uses the standard AWS credential chain:
+
+1. **EC2 IAM Instance Role** via IMDS (recommended for deployment on AWS EC2)
+2. Shared AWS config/credentials (`~/.aws/credentials`)
+3. OS-level environment variables (if set outside `.env`)
+
+If `S3_BUCKET_NAME` is not set (or `STORAGE_BACKEND=local`), the app automatically falls back to `./local_s3_data` so you can test the UI offline without an AWS account.
+
+### Minimal IAM Policy for Your EC2 Role
+
+Create an IAM Role for **EC2**, attach this least-privilege policy (replace `your-drive-bucket-name`), and attach the role to your EC2 instance (**Actions → Security → Modify IAM role**):
 
 ```json
 {
@@ -81,98 +53,158 @@ Create an IAM Role for **EC2** and attach an inline or managed policy granting a
     {
       "Effect": "Allow",
       "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
-      "Resource": "arn:aws:s3:::my-drive-bucket"
+      "Resource": "arn:aws:s3:::your-drive-bucket-name"
     },
     {
       "Effect": "Allow",
       "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-      "Resource": "arn:aws:s3:::my-drive-bucket/*"
+      "Resource": "arn:aws:s3:::your-drive-bucket-name/*"
     }
   ]
 }
 ```
 
-Attach this IAM Role to your EC2 instance (**Actions -> Security -> Modify IAM role**), and allow inbound TCP port `8000` (or `80`/`443` behind a reverse proxy) in the EC2 Security Group.
+Allow inbound TCP port **`8000`** in your EC2 Security Group.
 
-### 2. Install Prerequisites on EC2
+---
 
-**Ubuntu (22.04 / 24.04):**
-```bash
-sudo apt update && sudo apt install -y git curl python3 python3-venv
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source "$HOME/.local/bin/env"
-```
+## Environment Variables
 
-**Amazon Linux 2023:**
-```bash
-sudo dnf update -y && sudo dnf install -y git curl python3
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source "$HOME/.local/bin/env"
-```
+Copy `.env.example` to `.env` — **no AWS keys required**:
 
-### 3. Clone & Install the Application
+| Variable | Default | Description |
+| --- | --- | --- |
+| `STORAGE_BACKEND` | `auto` | `auto` (uses S3 if `S3_BUCKET_NAME` is set, else local), `s3`, or `local`. |
+| `S3_BUCKET_NAME` | *(empty)* | Your AWS S3 bucket name. |
+| `AWS_REGION` | *(auto)* | Optional. Leave blank to auto-detect from EC2 / bucket. |
+| `S3_ROOT_PREFIX` | *(empty)* | Optional prefix inside the bucket (e.g. `drive`). |
+| `S3_ENDPOINT_URL` | *(empty)* | Optional custom endpoint for MinIO, LocalStack, R2, etc. |
+| `APP_HOST` | `0.0.0.0` | Interface to bind (`0.0.0.0` for Docker / EC2). |
+| `APP_PORT` | `8000` | Port exposed by the app. |
+| `MAX_UPLOAD_MB` | `100` | Max upload size per file in MB. |
+
+---
+
+## Deploy with Docker & Docker Compose (Recommended)
+
+### 1. Clone the repository
 
 ```bash
 git clone https://github.com/MAHIRE-7/drive-clone-cloud-hustlers.git
 cd drive-clone-cloud-hustlers
-uv sync
 ```
 
-*(Alternative without `uv`: `python3 -m venv .venv && source .venv/bin/activate && pip install boto3 fastapi jinja2 pydantic-settings python-dotenv python-multipart "uvicorn[standard]"`)*
-
-### 4. Configure `.env` (Bucket Name Only)
-
-Create `.env` from `.env.example` and set your bucket name plus `APP_HOST=0.0.0.0` so the server listens on the EC2 network interface:
+### 2. Create `.env` (bucket name only)
 
 ```bash
 cp .env.example .env
-cat << 'EOF' > .env
+```
+
+Edit `.env` and set your bucket name:
+
+```env
 STORAGE_BACKEND=auto
-S3_BUCKET_NAME=my-drive-bucket
+S3_BUCKET_NAME=your-drive-bucket-name
 APP_HOST=0.0.0.0
 APP_PORT=8000
 MAX_UPLOAD_MB=100
-EOF
 ```
 
-> **Note:** Leave `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` unset — `boto3` automatically detects the EC2 IAM Instance Role via IMDS.
+> **EC2 IMDSv2 + Docker note:** On EC2 instances enforcing IMDSv2 (default), allow Docker containers to reach the instance metadata endpoint (`169.254.169.254`) by setting the hop limit to `2`:
+>
+> ```bash
+> aws ec2 modify-instance-metadata-options \
+>   --instance-id <YOUR_INSTANCE_ID> \
+>   --http-put-response-hop-limit 2
+> ```
 
-### 5. Test the S3 Connection & IAM Role
+### 3. Build and start the container
 
 ```bash
+docker compose up -d --build
+```
+
+### 4. View startup logs & verify S3
+
+```bash
+docker compose logs -f
+```
+
+When startup succeeds, you'll see the **CloudDrive S3 is LIVE!** banner confirming your S3 bucket and **Level 1 passed!** message.
+
+To run the full S3 read/write/delete diagnostic test inside the container:
+
+```bash
+docker compose exec clouddrive python main.py --test-s3
+```
+
+Open **`http://<EC2-PUBLIC-IP>:8000`** (or `http://localhost:8000` locally) in your browser!
+
+### Useful Docker Commands
+
+```bash
+docker compose ps          # Check container status & health
+docker compose restart     # Restart the app
+docker compose down        # Stop and remove container
+```
+
+---
+
+## Run Locally Without Docker (`uv`)
+
+```bash
+# Install dependencies
+uv sync
+
+# Run S3 diagnostics (optional)
 uv run python main.py --test-s3
-```
 
-You should see `Credentials: EC2 IAM Instance Role` and `PASS` across `HeadBucket`, `ListObjectsV2`, `PutObject`, `GetObject`, and `DeleteObjects`.
-
-### 6. Run the Server
-
-**Foreground test:**
-```bash
+# Start the server
 uv run python main.py
+
+# Run automated tests
+uv run pytest
 ```
-Then visit `http://<EC2-PUBLIC-IP>:8000` (and check the **AWS S3 Logs** panel at the bottom of the dashboard).
 
-**Run persistently with `systemd`:**
-```bash
-sudo tee /etc/systemd/system/clouddrive.service > /dev/null << EOF
-[Unit]
-Description=CloudDrive S3
-After=network.target
+Open **`http://127.0.0.1:8000`** in your browser.
 
-[Service]
-User=$USER
-WorkingDirectory=$PWD
-Environment="PATH=$PWD/.venv/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=$PWD/.venv/bin/python main.py
-Restart=always
-RestartSec=3
+---
 
-[Install]
-WantedBy=multi-user.target
-EOF
+## Project Structure
 
-sudo systemctl daemon-reload
-sudo systemctl enable --now clouddrive
-sudo systemctl status clouddrive
+```text
+.
+├── app/
+│   ├── main.py              # FastAPI endpoints & deployment startup banner
+│   ├── config.py            # Settings (no static AWS keys in .env)
+│   ├── models.py            # Pydantic request/response schemas
+│   ├── s3_test.py           # S3 connection & permission diagnostic tool
+│   ├── aws_logs.py          # In-memory AWS/S3 dashboard log buffer
+│   ├── storage/
+│   │   ├── base.py          # Abstract storage interface & path validation
+│   │   ├── s3_backend.py    # AWS S3 implementation (list, upload, copy, delete)
+│   │   └── local_backend.py # Local disk simulator for offline dev
+│   ├── templates/index.html # Web UI template
+│   └── static/              # Frontend JS & CSS
+├── tests/                   # Unit & API tests (pytest)
+├── Dockerfile               # Slim non-root Python 3.12 + uv image
+├── docker-compose.yml       # Single-command deployment (EC2 IAM Role ready)
+├── .dockerignore            # Keeps secrets & caches out of the Docker image
+├── .env.example             # Clean env template (bucket name only)
+└── main.py                  # App entrypoint & --test-s3 CLI
 ```
+
+---
+
+## Features at a Glance
+
+- Upload multiple files or entire folders (preserving nested paths) straight to S3
+- Create folders, rename, move across folders, search, preview in-browser, download, and recursively delete
+- Grid and List views with live bucket storage totals
+- Built-in **Test S3 Connection** modal & live **AWS S3 Logs** panel in the dashboard
+- Zero static AWS keys needed when running on EC2 with an IAM Instance Role
+
+---
+
+> **It was a pleasure building this with you!**
+> Once you see that `CloudDrive S3 is LIVE!` banner and upload your first file to S3 — **champ, you did it! You passed Level 1.** Keep shipping!

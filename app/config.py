@@ -18,11 +18,12 @@ class Settings(BaseSettings):
 
     storage_backend: Literal["auto", "s3", "local"] = "auto"
 
-    # AWS S3 / S3-compatible configuration.
-    # Leave AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY empty to use OS env vars,
-    # ~/.aws/credentials, or an EC2 IAM Instance Role automatically.
+    # AWS S3 configuration.
+    # Static AWS keys are intentionally omitted from .env — on EC2, attach an
+    # IAM Instance Role and boto3 will authenticate automatically via IMDS.
     s3_bucket_name: str = ""
     aws_region: str = ""
+    # Kept optional (empty by default) for programmatic overrides / tests only
     aws_access_key_id: str = ""
     aws_secret_access_key: str = ""
     aws_session_token: str = ""

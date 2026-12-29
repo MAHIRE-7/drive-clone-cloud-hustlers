@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import AsyncIterator, Literal
 from urllib.parse import quote
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -12,7 +13,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app.aws_logs import clear_aws_logs, get_aws_logs
+from app.aws_logs import clear_aws_logs, get_aws_logs, log_aws_event
 from app.config import Settings, get_settings
 from app.models import (
     AwsLogsResponse,
@@ -38,7 +39,50 @@ from app.storage.base import (
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
-app = FastAPI(title="CloudDrive S3", version="0.1.0")
+def _print_deploy_banner() -> None:
+    """Display a friendly startup message once the app is deployed and ready."""
+    settings_fn = app.dependency_overrides.get(get_settings, get_settings)
+    cfg = settings_fn()
+
+    if cfg.effective_backend == "s3":
+        backend_label = f"AWS S3 (bucket: {cfg.s3_bucket_name.strip()})"
+        auth_label = "EC2 IAM Instance Role / default AWS credential chain"
+    else:
+        backend_label = f"Local S3 Simulator ({cfg.local_storage_dir})"
+        auth_label = "Local dev mode (no AWS credentials required)"
+
+    banner = (
+        "\n"
+        "================================================================\n"
+        "  CloudDrive S3 is LIVE!\n"
+        "----------------------------------------------------------------\n"
+        f"  Backend     : {backend_label}\n"
+        f"  Auth Mode   : {auth_label}\n"
+        f"  Listening   : http://{cfg.app_host}:{cfg.app_port}\n"
+        "----------------------------------------------------------------\n"
+        "  It was a pleasure building this with you!\n"
+        "  Champ, you did it - you deployed CloudDrive S3 and passed\n"
+        "  Level 1! Go push some files to S3 and enjoy the ride.\n"
+        "================================================================\n"
+    )
+    print(banner, flush=True)
+    log_aws_event(
+        level="INFO",
+        source="app.startup",
+        operation="DeployReady",
+        bucket=cfg.s3_bucket_name.strip() or None,
+        message="Champ, you did it! CloudDrive S3 is live - you passed Level 1!",
+    )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Run startup banner once the FastAPI application is ready to serve."""
+    _print_deploy_banner()
+    yield
+
+
+app = FastAPI(title="CloudDrive S3", version="0.1.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 
@@ -83,8 +127,9 @@ def api_list_items(
     path: str = Query(default=""),
     backend: StorageBackend = Depends(get_storage_backend),
 ) -> ListResponse:
-    """List folders and files inside the requested folder path."""
+    """List folders and files inside the requested S3 prefix / folder path."""
     try:
+        # Calls S3 ListObjectsV2 with Prefix + Delimiter="/" inside S3Backend.list_folder()
         return backend.list_folder(path)
     except Exception as exc:
         raise _handle_storage_error(exc) from exc
@@ -159,8 +204,10 @@ def api_upload_files(
             target_folder = "/".join([p for p in [base_folder, *sub_parts] if p])
 
             if sub_parts and hasattr(backend, "ensure_folder"):
+                # Create zero-byte "folder/" markers in S3 before pushing nested files
                 backend.ensure_folder(target_folder)
 
+            # Push the uploaded file stream directly to S3 via boto3 upload_fileobj()
             item = backend.upload_file(
                 folder_path=target_folder,
                 filename=filename,
